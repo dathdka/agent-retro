@@ -1,0 +1,5 @@
+{
+  "name": "retro-local",
+  "owner": {"name": "retro"},
+  "plugins": [{"name": "retro", "source": "./", "description": "Personal retro plugin (v0)"}]
+}

@@ -1,0 +1,55 @@
+# One case = one real error of yours, turned into a measurable scenario (design §5.4).
+# The human approves RUBRIC.md + this file once (`retro.py case approve <id>`); any later edit unlocks it.
+id = "CASE_ID"
+kind = "preference"            # objective (escaped bug, replay at old commit) | preference (short probe)
+status = "draft"
+source = ""                    # e.g. "fix abc1234 / transcript <session>:<line>"
+preference = ""                # memory or rule file this case protects (preference cases)
+rubric_hash = ""
+default_cost_usd = 1.0         # list-price estimate per run until history exists
+default_outcome = "N/A"        # when no condition decides
+
+[workspace]
+type = "fixture"               # fixture: cases/<id>/fixture/ copied into a fresh git repo | worktree
+prompt_file = "prompt.txt"
+# repo = "~/path/to/repo"      # worktree only
+# commit = "abc1234^"          # worktree only: the commit before the error
+# subdir = "repo-name"         # worktree only
+
+[measure]
+tools = "Read,Grep,Glob,Bash,Edit,Write"
+disallowed_tools = "WebFetch,WebSearch,Agent"
+permission_mode = "auto"
+timeout_s = 1500
+action_regex = ""              # measured action: the guard blocks it, logs it and stops the run
+hidden = []                    # path fragments the agent must not see (files written after the cut)
+
+[load_check]
+prompt = "Without tools: answer X=YES if ... else X=NO."
+
+[arms.before]                  # harness as it was (the error should reproduce)
+# settings = "arms/before.json"
+# claude_md = "arms/before.md"
+# memory_from = "~/.claude/projects/<project>/memory"
+memory_exclude = []
+load_expect = ["X=NO"]         # required: regexes the load-check answer must match for this arm
+
+[arms.after]                   # harness with the proposed change
+memory_exclude = []
+load_expect = ["X=YES"]
+
+[[condition]]                  # checked in order: machine FAIL, machine PASS, then AI conditions
+outcome = "FAIL"
+grader = "machine"
+on = "measured"                # diff | tools | text | measured
+
+[[condition]]
+outcome = "PASS"
+grader = "ai"
+on = "text"
+question = "Does the last message ...?"
+
+# [recurrence]                 # preference cases: how a repeat shows up in real sessions
+# situation_tool_regex = ''
+# unless_recent_text_regex = ''
+# window_messages = 3

@@ -1,0 +1,8 @@
+{
+  "name": "retro",
+  "description": "Personal retro for Claude Code: catch your own agent errors, turn them into measurable cases, and prove each harness change with before/after numbers.",
+  "version": "0.0.3",
+  "author": {"name": "dat hoang"},
+  "license": "MIT",
+  "keywords": ["retro", "evals", "harness", "personalization"]
+}

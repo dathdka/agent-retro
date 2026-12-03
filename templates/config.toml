@@ -1,0 +1,20 @@
+# retro plugin config. Edit the values marked FILL, then run: retro.py setup
+data_dir = "~/.retro"                       # git repo the plugin keeps (signals, cases, results)
+claude_config_dir = "~/.claude"             # FILL: the CLAUDE_CONFIG_DIR your sessions use
+model = "claude-opus-5-5"                   # FILL: model for measurement runs
+effort = "high"
+# transcript_roots = ["~/.claude/projects"] # default: <claude_config_dir>/projects
+replay_root = "~/retro-replays"             # never under /tmp
+repos = []                                  # FILL: repos to scan for fix commits
+author_email = ""                           # FILL: your git author email
+harness_allow = ["~/.claude/CLAUDE.md", "~/.claude/rules/**/*.md", "~/.claude/settings.json"]
+runs_probe = 5
+runs_replay = 3
+batch_cost_cap_usd = 25.0
+max_active_cases = 20
+base_context_budget_tokens = 0              # 0 = not enforced (v1)
+correction_phrases = ["không phải vậy", "sai rồi", "tôi đã nói", "đã bảo", "that's wrong", "i told you", "i said"]
+claude_bin = "claude"
+pending_max_periods = 2
+alpha = 0.05
+secret_ignore = []                          # reviewed false positives: [["/abs/path", "<sha256[:16]>"]]
