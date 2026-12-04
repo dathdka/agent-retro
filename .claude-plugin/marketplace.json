@@ -1,5 +1,5 @@
 {
-  "name": "retro-local",
-  "owner": {"name": "retro"},
-  "plugins": [{"name": "retro", "source": "./", "description": "Personal retro plugin (v0)"}]
+  "name": "agent-retro",
+  "owner": {"name": "dathdka"},
+  "plugins": [{"name": "retro", "source": "./", "description": "Personal retro for Claude Code: turn your agent's own errors into measured before/after cases"}]
 }
