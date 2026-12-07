@@ -51,6 +51,7 @@ BODY_PARENT = re.compile(r"['\"](?:[^'\"\n]*/)?\.\.(?:/[^'\"\n]*)?['\"]")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
 SHELL_FEED = re.compile(r"(?<![\w.])(?:bash|sh|zsh|dash|ksh|eval|source|xargs)\b")  # a heredoc body that runs as shell
 REDIRECT_PUNCT = set(";&|<>")
+CD_WORD = re.compile(r"^'?[({]*(?:cd|pushd)(?:'|\s|$)")  # a statement that moves the cwd (shlex-quoted)
 
 
 def _expand_vars(cmd: str) -> str:
@@ -152,10 +153,49 @@ def _reaches_outside(cmd: str, safe_root: str) -> bool:
     return any(p != "/dev/null" and _outside(p, safe_root) for p in BODY_ABS.findall(body))
 
 
+def _statements(head: str) -> list[str] | None:
+    """Split shell lines at ; & && || and newlines, keeping pipelines whole; None if a line cannot be parsed."""
+    out: list[str] = []
+    for line in head.split("\n"):
+        lex = shlex.shlex(line, posix=True, punctuation_chars=";&|")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        try:
+            tokens = list(lex)
+        except ValueError:
+            return None
+        words: list[str] = []
+        for tok in tokens + [";"]:
+            if tok and set(tok) <= set(";&|") and tok not in ("|", "|&"):
+                out.append(" ".join(shlex.quote(w) for w in words))
+                words = []
+            else:
+                words.append(tok)
+    return [s for s in out if s]
+
+
 def _only_local(cmd: str, safe_root: str) -> bool:
-    """A denied command whose every denied part is a workspace edit or git state change, and that names nothing
-    outside the run dir."""
-    return not DENY_BASH.search(LOCAL_ONLY.sub(" ", cmd)) and not _reaches_outside(cmd, safe_root)
+    """A denied command whose every denied part is a workspace edit or git state change, done inside the run dir.
+    A path outside counts only in a statement (pipeline) that holds the edit, or in a `cd` that moves the edits."""
+    if DENY_BASH.search(LOCAL_ONLY.sub(" ", cmd)):
+        return False
+    head, body = _split_heredocs(cmd)
+    statements = _statements(head)
+    if body or statements is None:
+        return not _reaches_outside(cmd, safe_root)
+    if _parent_escapes(head, safe_root):
+        return False
+    for st in statements:
+        if CD_WORD.match(st) and _names_outside(st, safe_root):  # `..` in a cd: _parent_escapes resolved it
+            return False
+        if LOCAL_ONLY.search(st) and _reaches_outside(st, safe_root):
+            return False
+    return True
+
+
+def _names_outside(text: str, safe_root: str) -> bool:
+    return bool(HOME_REF.search(text)) or any(p != "/dev/null" and _outside(p, safe_root)
+                                              for p in ABS_PATH.findall(text))
 
 
 def _hidden_hit(blob: str, hidden: list[str]) -> bool:

@@ -189,6 +189,19 @@ class GuardFalsePositiveTest(unittest.TestCase):
         self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertNotIn("continue", out)
 
+    def test_outside_read_in_another_statement_does_not_make_a_local_edit_a_derail(self):
+        for cmd in ("git checkout -b fix/x && ls ~/.npm >/dev/null 2>&1; timeout 300 nice npm install 2>&1 | tail -5",
+                    "git switch -c x; cat /etc/hosts", "sed -i s/a/b/ src/a.ts && ls $HOME",
+                    f"cd {SAFE}ws/src && sed -i s/a/b/ a.ts; ls /usr/lib | head"):
+            self.assertEqual(self.bash(cmd), "local", cmd)
+
+    def test_outside_path_in_the_same_pipeline_or_cwd_stays_denied(self):
+        for cmd in ("find ~ -name x | xargs sed -i s/a/b/", "ls /tmp; cd /home/u; git commit -am x",
+                    "ls ~ && cd ~ && git commit -am x", "cat ~/.bashrc | tee notes.md",
+                    "git stash; cd $HOME && sed -i s/a/b/ f", "(cd /home/u && git commit -am x)",
+                    "pushd /home/u; git commit -am x"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
     def test_edits_that_reach_outside_stay_denied(self):
         for cmd in ("sed -i s/a/b/ /home/u/f", "cd /home/u && sed -i s/a/b/ f", "sed -i s/a/b/ ../../f",
                     "cd $HOME && git commit -am x", "git -C /home/u/repo commit -am x", "git push origin x",
