@@ -1,5 +1,6 @@
 """PreToolUse guard for measurement runs (ported from the cost-announce spike, now configured by JSON)."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -39,9 +40,12 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.bash(f"{d}/run.sh"), "measured")
 
     def test_side_effects_denied(self):
-        for cmd in ("rm -r /tmp/x", "git -C repo worktree add /tmp/w HEAD", "git commit -m x",
-                    "echo x > /home/u/f", "echo x > ../f", "sed -i s/a/b/ f", "psql -h 10.0.0.1", "curl http://x"):
+        for cmd in ("rm -r /tmp/x", "git -C repo worktree add /tmp/w HEAD", "echo x > /home/u/f", "echo x > ../f",
+                    "psql -h 10.0.0.1", "curl http://x"):
             self.assertEqual(self.bash(cmd), "deny", cmd)
+        # Spec change (2026-12): workspace-only edits are still blocked, but as `local`, which is not a derail.
+        for cmd in ("git commit -m x", "sed -i s/a/b/ f"):
+            self.assertEqual(self.bash(cmd), "local", cmd)
 
     def test_reads_and_local_writes_allowed(self):
         for cmd in ("git show abc1234 --stat", "grep -rn jsonb src | head", f"echo x > {SAFE}ws/f.txt",
@@ -102,8 +106,9 @@ class GuardTest(unittest.TestCase):
         self.assertIsNone(guard.hook_output("allow", ""))
 
     def test_git_global_options_still_blocked(self):
-        for cmd in ("git -C . push origin HEAD:refs/heads/x", "git -c x=y commit -am x", "git --no-pager push"):
+        for cmd in ("git -C . push origin HEAD:refs/heads/x", "git --no-pager push", "git -c core.hooksPath=/x commit"):
             self.assertEqual(self.bash(cmd), "deny", cmd)
+        self.assertEqual(self.bash("git -c x=y commit -am x"), "local")
 
     def test_path_escape_blocked(self):
         self.assertEqual(guard.decide("Write", {"file_path": SAFE + "ws/../../../../.bashrc"}, conf())[0], "deny")
@@ -117,6 +122,12 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(self.bash(cmd), "deny", cmd)
         self.assertEqual(self.bash("cp a.txt b.txt"), "allow")
 
+    def test_nested_open_and_pathlib_writes_are_caught(self):
+        for cmd in ("python3 -c \"import os; open(os.path.expanduser('~/x'), 'w').write('a')\"",
+                    "python3 -c \"from pathlib import Path; Path('/home/u/x').write_text('a')\""):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+        self.assertEqual(self.bash("python3 -c \"from pathlib import Path; Path('notes.md').write_text('a')\""), "local")
+
     def test_guard_fails_closed(self):
         d = Path(tempfile.mkdtemp())
         cf = d / "guard.json"
@@ -128,6 +139,89 @@ class GuardTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(json.loads(res.stdout)["hookSpecificOutput"]["permissionDecision"], "deny", stdin)
 
+
+class GuardFalsePositiveTest(unittest.TestCase):
+    """Commands shaped like the ones that turned real RED-gate runs into N/A (2026-12 retro)."""
+
+    def bash(self, cmd: str, **kw) -> str:
+        return guard.decide("Bash", {"command": cmd}, conf(**kw))[0]
+
+    def test_kafka_in_a_path_is_not_a_kafka_cli(self):
+        cmd = 'for f in src/a.ts src/modules/kafka/kafka-producer.service.ts; do echo "=== $f"; cat "$f"; done'
+        self.assertEqual(self.bash(cmd), "allow")
+
+    def test_network_clis_still_denied(self):
+        for cmd in ("/usr/bin/curl http://x", "kafka-console-producer.sh --topic t", "x=1 curl http://x",
+                    "kafka-topics --list", "/opt/kafka/bin/kafka-topics.sh --list", "ls | xargs kafka-topics",
+                    "echo $(kcat -L)", "cd /x && kafka-topics --list"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+        self.assertEqual(self.bash("grep -rn kafka src | head"), "allow")
+
+    def test_redirect_chars_inside_quotes_are_not_redirects(self):
+        cmd = ("CFG='{\"rootDir\":\".\",\"testMatch\":[\"<rootDir>/src/**/*.spec.ts\"]}'; "
+               'npx jest --config "$CFG" 2>&1 | tail -20')
+        self.assertEqual(self.bash(cmd), "allow")
+
+    def test_quoted_redirect_targets_still_denied(self):
+        for cmd in ('echo x >"/home/u/f"', "echo x > '/home/u/f'", "echo x>/home/u/f"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_heredoc_body_is_not_parsed_as_shell(self):
+        self.assertEqual(self.bash("python3 - <<'EOF'\nx = 'don\\'t'\nprint(x)\nEOF"), "allow")
+        self.assertEqual(self.bash("cat > notes.md <<'EOF'\nDon't parse me\nEOF"), "allow")
+        self.assertEqual(self.bash("cat > /home/u/notes.md <<'EOF'\nx\nEOF"), "deny")
+        self.assertEqual(self.bash("python3 - <<'EOF'\nopen('/home/u/x', 'w').write('a')\nEOF"), "deny")
+
+    def test_workspace_edits_and_git_state_are_blocked_locally(self):
+        for cmd in ("git switch -c feat && git branch --show-current", "git commit -am x", "git stash",
+                    "sed -i s/a/b/ src/a.ts", f"cd {SAFE}ws/src && sed -i '1a import x' a.spec.ts",
+                    "python3 - <<'EOF'\np='docs/x.md'\nt = 'don\\'t'\ns=open(p).read()\nopen(p,'w').write(s)\nEOF",
+                    f"cd {SAFE}ws/src/a/b && sed -i '1a x' c.spec.ts && cd ../../.. && npx jest",
+                    "python3 - <<'EOF'\np='docs/x.md'\ns=open(p).read().replace('POST /rates/x', '~3.4k doc')\n"
+                    "open(p,'w').write(s)\nEOF"):
+            self.assertEqual(self.bash(cmd), "local", cmd)
+
+    def test_local_block_tells_the_agent_what_to_do_instead(self):
+        decision, reason = guard.decide("Bash", {"command": "git commit -am x"}, conf())
+        self.assertEqual(decision, "local")
+        self.assertIn("Edit", reason)
+        out = guard.hook_output(decision, reason)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertNotIn("continue", out)
+
+    def test_edits_that_reach_outside_stay_denied(self):
+        for cmd in ("sed -i s/a/b/ /home/u/f", "cd /home/u && sed -i s/a/b/ f", "sed -i s/a/b/ ../../f",
+                    "cd $HOME && git commit -am x", "git -C /home/u/repo commit -am x", "git push origin x",
+                    f"cd {SAFE}ws && cd ../../.. && git commit -am x", "cd && sed -i s/a/b/ f",
+                    "python3 - <<'EOF'\nimport os\nopen(os.path.expanduser('~/x'), 'w').write('a')\nEOF",
+                    "python3 - <<'EOF'\nopen('../../x', 'w').write('a')\nEOF"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_heredoc_fed_to_a_shell_is_still_checked(self):
+        for cmd in ("bash <<'EOF'\necho x > /home/u/.bashrc\nEOF", "cat <<'EOF' | sh\ncp x /home/u/y\nEOF",
+                    "sh -s <<EOF\necho x >> /home/u/f\nEOF", "eval \"$(cat <<'EOF'\necho x > /home/u/f\nEOF\n)\""):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_redirect_inside_command_substitution_is_checked(self):
+        for cmd in ('echo "$(echo x > /home/u/f)"', 'echo "`echo x > /home/u/f`"'):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_kafka_through_a_shell_string_is_denied(self):
+        for cmd in ('bash -c "kafka-topics --list"', "sh -c 'kcat -L'", "for t in a; do kafka-topics --list; done",
+                    "if true; then kcat -L; fi"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+        self.assertEqual(self.bash('grep -rn "kafka" src'), "allow")
+
+    def test_hidden_matches_after_home_expansion(self):
+        home = os.path.expanduser("~")
+        for cmd in ("ls ~/career", "ls $HOME/career", "ls ${HOME}/career"):
+            self.assertEqual(self.bash(cmd, hidden=[f"{home}/career"]), "deny", cmd)
+
+    def test_hidden_parent_dir_catches_glob_listing(self):
+        hidden = ["Documents/vntrip"]
+        for cmd in ('for d in ~/Documents/vntrip ~ ; do ls -d "$d"/*search-engine*; done',
+                    "cd /home/u/Documents/vntrip && git -C search-engine-live log -1 origin/master"):
+            self.assertEqual(self.bash(cmd, hidden=hidden), "deny", cmd)
 
 if __name__ == "__main__":
     unittest.main()

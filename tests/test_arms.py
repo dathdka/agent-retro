@@ -210,6 +210,16 @@ class ArmsTest(unittest.TestCase):
         self.assertNotIn("probe.sql", diff)
         self.assertIn("touched.txt", diff)
 
+    def test_files_written_by_load_check_are_gone_before_the_run(self):
+        os.environ["FAKE_LOAD_WRITE"] = "1"
+        try:
+            meta = arms.run(self.cfg, self.case, "before", "r1", harness_version="v")
+        finally:
+            del os.environ["FAKE_LOAD_WRITE"]
+        ws = Path(meta["run_dir"]) / "ws"
+        self.assertFalse((ws / "probe.sql").exists(), "the run must not see what the load check wrote")
+        self.assertTrue((ws / "touched.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

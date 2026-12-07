@@ -160,12 +160,27 @@ def _result_cost(jsonl: Path) -> tuple[float, bool | None]:
     return cost, is_error
 
 
+def _discard_load_check_writes(ws: Path, diff_dir: Path, ws_before: set[str]) -> None:
+    """The load check is not part of the run: drop what it wrote, so the measured agent never sees it.
+    Restores the repo to the cut (ignored files stay) and removes new top-level entries of ws outside the repo."""
+    _git(diff_dir, "reset", "-q", "--hard", "HEAD")
+    _git(diff_dir, "clean", "-fdq")
+    for name in set(os.listdir(ws)) - ws_before:
+        path = ws / name
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+
 def run(cfg: Config, case: Case, arm: str, run: str, harness_version: str, fallback_cost: float | None = None) -> dict:
     """Prepare, load-check, run, save stream + diff + meta under <data_dir>/results/<case>/."""
     run_dir = prepare(cfg, case, arm, run)
     results = cfg.data_dir / "results" / case.id
     meta = {"case": case.id, "run": run, "arm": arm, "arm_hash": arm_hash(case, arm),
             "harness_version": harness_version, "model": cfg.model, "run_dir": str(run_dir)}
+    ws = run_dir / "ws"
+    ws_before = set(os.listdir(ws))
     ok, text, check_cost = load_check(cfg, case, arm, run_dir)
     meta.update({"load_check": text, "cost": check_cost})
     if not ok:
@@ -173,8 +188,7 @@ def run(cfg: Config, case: Case, arm: str, run: str, harness_version: str, fallb
         datastore.write_json_atomic(results / f"{run}.meta.json", meta)
         return meta
     diff_dir = Path((run_dir / "diff_dir").read_text(encoding="utf-8"))
-    _git(diff_dir, "add", "-A")  # files the load check wrote become the baseline, never part of the run's diff
-    _git(diff_dir, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "after load check")
+    _discard_load_check_writes(ws, diff_dir, ws_before)
     prompt = (case.dir / case.workspace["prompt_file"]).read_text(encoding="utf-8")
     cmd = ["timeout", str(case.measure.get("timeout_s", 1500)), cfg.claude_bin, "-p",
            *_flags(cfg, case, run_dir, arm), "--output-format", "stream-json", "--verbose"]

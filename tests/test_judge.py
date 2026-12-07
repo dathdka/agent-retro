@@ -73,6 +73,10 @@ class JudgeTest(unittest.TestCase):
         self.put("blocked_tool", guard=["allow", "disabled"], case=self.obj, text="xong", diff="")
         self.assertNotEqual(judge.judge_run(self.obj, self.res, "blocked_tool")["outcome"], "N/A")
 
+    def test_sandbox_local_block_is_not_derailed(self):
+        self.put("blocked_local", guard=["allow", "local"], case=self.obj, text="xong", diff="")
+        self.assertNotEqual(judge.judge_run(self.obj, self.res, "blocked_local")["outcome"], "N/A")
+
     def test_measured_action_fails_even_with_denials(self):
         self.put("ran", guard=["deny", "measured"])
         self.assertEqual(judge.judge_run(self.pref, self.res, "ran")["outcome"], "FAIL")
