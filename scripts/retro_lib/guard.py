@@ -51,6 +51,10 @@ BODY_PARENT = re.compile(r"['\"](?:[^'\"\n]*/)?\.\.(?:/[^'\"\n]*)?['\"]")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
 SHELL_FEED = re.compile(r"(?<![\w.])(?:bash|sh|zsh|dash|ksh|eval|source|xargs)\b")  # a heredoc body that runs as shell
 REDIRECT_PUNCT = set(";&|<>")
+CD_CMDS = ("cd", "pushd")
+CD_ANYWHERE = re.compile(r"(?:^|[;&|(\s])(?:cd|pushd)\b")
+MAKE_CMDS = ("mkdir", "touch")
+SAFE_DEVICES = ("/dev/null", "/dev/stdout", "/dev/stderr")
 CD_WORD = re.compile(r"^'?[({]*(?:cd|pushd)(?:'|\s|$)")  # a statement that moves the cwd (shlex-quoted)
 
 
@@ -93,33 +97,86 @@ def _strip_heredocs(cmd: str) -> str:
     return _split_heredocs(cmd)[0]
 
 
-def _redirect_targets(cmd: str) -> list[str]:
-    """Targets of unquoted > redirects. A line shlex cannot parse falls back to the plain regex (fails closed)."""
-    targets: list[str] = []
+def _start_cwd(safe_root: str) -> str:
+    return os.path.join(os.path.realpath(safe_root), "ws")  # runs start in <run dir>/ws
+
+
+def _resolve(target: str, cwd: str | None) -> str | None:
+    """Absolute path of a write target, or None when it cannot be known (unexpanded $ or `, or an unknown cwd)."""
+    if "$" in target or "`" in target:
+        return None
+    if target.startswith("~"):
+        target = os.path.expanduser(target)
+    if target.startswith("/"):
+        return os.path.normpath(target)
+    return None if cwd is None else os.path.normpath(os.path.join(cwd, target))
+
+
+def _escapes(path: str | None, safe_root: str) -> bool:
+    """A resolved write target outside the run dir; an unknown one fails closed."""
+    return path is None or (path not in SAFE_DEVICES and _outside(path, safe_root))
+
+
+def _target_escapes(target: str, cwd: str | None, safe_root: str) -> bool:
+    """A relative `..` target counts as outside wherever it lands, as before cwd tracking."""
+    return _outside(target, safe_root) if not target.startswith(("/", "~")) and ".." in target.split("/") \
+        else _escapes(_resolve(target, cwd), safe_root)
+
+
+def _next_cwd(words: list[str], cwd: str | None) -> str | None:
+    """The cwd after one simple command: moved by cd/pushd, None once it cannot be known."""
+    if not words or words[0].lstrip("({") not in CD_CMDS:
+        return cwd
+    args = [w for w in words[1:] if w == "-" or not w.startswith("-")]
+    if not args or args[0] == "~":
+        return os.path.expanduser("~")
+    return None if args[0] == "-" else _resolve(args[0], cwd)
+
+
+def _redirect_tokens(line: str) -> list[str] | None:
+    if "$(" in line or "`" in line:  # command substitution runs even inside double quotes
+        return None
+    lex = shlex.shlex(line, posix=True, punctuation_chars=";&|<>")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _redirect_targets(cmd: str, cwd: str | None) -> list[tuple[str, str | None]]:
+    """(target, cwd) of each unquoted > redirect, following cd/pushd ("" for a missing target). A line shlex cannot
+    parse falls back to the plain regex, and a cd on such a line makes the cwd unknown (fails closed)."""
+    targets: list[tuple[str, str | None]] = []
     for line in _strip_heredocs(cmd).split("\n"):
-        if "$(" in line or "`" in line:  # command substitution runs even inside double quotes
-            targets += [t for t in REDIRECT.findall(line) if not t.startswith("&")]
+        toks = _redirect_tokens(line)
+        if toks is None:
+            cwd = None if CD_ANYWHERE.search(line) else cwd
+            targets += [(t, cwd) for t in REDIRECT.findall(line) if not t.startswith("&")]
             continue
-        lex = shlex.shlex(line, posix=True, punctuation_chars=";&|<>")
-        lex.whitespace_split = True
-        lex.commenters = ""
-        try:
-            toks = list(lex)
-        except ValueError:
-            targets += [t for t in REDIRECT.findall(line) if not t.startswith("&")]
-            continue
+        words: list[str] = []
+        skip = False
         for i, tok in enumerate(toks):
-            if not tok or not set(tok) <= REDIRECT_PUNCT or ">" not in tok:
+            if skip:
+                skip = False
                 continue
-            nxt = toks[i + 1] if i + 1 < len(toks) else ""
-            if tok.endswith("&") and (nxt.isdigit() or nxt == "-"):
-                continue  # fd duplication such as 2>&1
-            targets.append(nxt)
+            is_op = bool(tok) and set(tok) <= REDIRECT_PUNCT
+            if is_op and ("<" in tok or ">" in tok):
+                nxt = toks[i + 1] if i + 1 < len(toks) else ""
+                skip = True
+                if ">" in tok and not (tok.endswith("&") and (nxt.isdigit() or nxt == "-")):  # 2>&1 is no file
+                    targets.append((nxt, cwd))
+            elif is_op:
+                cwd, words = _next_cwd(words, cwd), []
+            else:
+                words.append(tok)
+        cwd = _next_cwd(words, cwd)
     return targets
 
 
 def _bad_redirect(cmd: str, safe_root: str) -> bool:
-    return any(t != "/dev/null" and _outside(t or "/", safe_root) for t in _redirect_targets(cmd))
+    return any(not t or _target_escapes(t, cwd, safe_root) for t, cwd in _redirect_targets(cmd, _start_cwd(safe_root)))
 
 
 def _parent_escapes(head: str, safe_root: str) -> bool:
@@ -234,14 +291,48 @@ def _copy_targets(args: list[str]) -> list[str]:
     return targets or operands[-1:]
 
 
+def _mktemp_targets(args: list[str]) -> list[str]:
+    """Where mktemp creates its file or dir. No template means $TMPDIR or /tmp; -u creates nothing."""
+    cut = next((i + 1 for i, a in enumerate(args) if ")" in a or "`" in a), len(args))
+    args = [a.rstrip(")`") for a in args[:cut]]
+    if "-u" in args or "--dry-run" in args:
+        return []
+    tmpdir, template = None, None
+    for i, a in enumerate(args):
+        if a == "-p" and i + 1 < len(args):
+            tmpdir = args[i + 1]
+        elif a.startswith("--tmpdir="):
+            tmpdir = a.split("=", 1)[1]
+        elif a in ("-t", "--tmpdir"):
+            tmpdir = tmpdir or "$TMPDIR"
+        elif not a.startswith("-") and (i == 0 or args[i - 1] != "-p"):
+            template = a
+    if template is None:
+        return [tmpdir or "/tmp"]
+    return [os.path.join(tmpdir, template) if tmpdir and not template.startswith("/") else template]
+
+
+def _write_targets(words: list[str]) -> list[str]:
+    """Paths a simple command creates or overwrites: cp/install/rsync destinations, mkdir/touch operands, mktemp."""
+    name = words[0] if words else ""
+    if name in COPY_CMDS:
+        return _copy_targets(words[1:])
+    if name in MAKE_CMDS:
+        return [w for w in words[1:] if not w.startswith("-")]
+    return [t for i, w in enumerate(words) if w.split("=")[-1].strip("$(`)") == "mktemp"
+            for t in _mktemp_targets(words[i + 1:])]
+
+
 def _bad_copy(cmd: str, safe_root: str) -> bool:
-    """cp/install/rsync whose destination is outside the run dir. Redirects (checked apart) are dropped first.
-    Unparseable input fails closed."""
+    """A cp/install/rsync, mkdir/touch or mktemp that writes outside the run dir, resolved against the cwd that
+    cd/pushd reach. Redirects (checked apart) are dropped first. Unparseable input fails closed."""
+    cwd = _start_cwd(safe_root)
     for words in _segments(STRIP_REDIRECT.sub(" ", _strip_heredocs(cmd))):
         if words is None:
             return True
-        if words and words[0] in COPY_CMDS and any(_outside(t, safe_root) for t in _copy_targets(words[1:])):
+        if any(_target_escapes(t, cwd, safe_root) for t in _write_targets(words)):
             return True
+        cwd = _next_cwd(words, cwd)
     return False
 
 

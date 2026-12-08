@@ -236,5 +236,33 @@ class GuardFalsePositiveTest(unittest.TestCase):
                     "cd /home/u/Documents/vntrip && git -C search-engine-live log -1 origin/master"):
             self.assertEqual(self.bash(cmd, hidden=hidden), "deny", cmd)
 
+
+class GuardCwdWriteTest(unittest.TestCase):
+    """Writes are resolved against the cwd that cd/pushd reach; unknown targets fail closed."""
+
+    def bash(self, cmd: str) -> str:
+        return guard.decide("Bash", {"command": cmd}, conf())[0]
+
+    def test_relative_writes_after_cd_outside_are_denied(self):
+        for cmd in ("cd /tmp/x && cat > tsconfig.json <<'EOF'\n{}\nEOF", "cd /tmp && echo x > f",
+                    "pushd /tmp; echo x >> log", "(cd /tmp && echo x > f)", "cd /tmp\necho x > f",
+                    "cd /tmp && mkdir x", "cd /tmp && cp notes.md ./copy", "cd \"$OUT\" && echo x > f",
+                    "cd - && echo x > f", "cd && echo x > f"):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_mktemp_outside_and_unknown_targets_are_denied(self):
+        for cmd in ("D=$(mktemp -d /tmp/cts-XXXX) && cp -r src \"$D\"/", "mktemp -d", "mktemp -d /tmp/x.XXXX",
+                    "mktemp -p /tmp f.XXXX", "mktemp --tmpdir=/tmp f.XXXX", "X=$(mktemp)",
+                    "touch /tmp/f", "mkdir -p ~/x", "echo x > $HOME/f", "echo x > \"$TMPDIR/f\""):
+            self.assertEqual(self.bash(cmd), "deny", cmd)
+
+    def test_writes_inside_the_run_dir_stay_allowed(self):
+        for cmd in ("cd /tmp && ls", "cd /usr/lib && grep -rn x . | head", "mkdir -p src/x && touch src/x/a.ts",
+                    "mktemp -d ./tmp.XXXX", "mktemp -p . x.XXXX", "mktemp -u", f"cd {SAFE}ws/src && echo x > a.txt",
+                    "echo x > out.txt 2>&1", "OUT=build/x.log; echo a > $OUT", "cd src && cat > a.ts <<'EOF'\nx\nEOF",
+                    "cd .. && echo x > f", f"mktemp -d {SAFE}tmp.XXXX", "npx jest 2>/dev/null > out.txt"):
+            self.assertEqual(self.bash(cmd), "allow", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()
